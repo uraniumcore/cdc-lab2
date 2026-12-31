@@ -1,13 +1,167 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""Distributed chat & replicated key-value node (CDC Lab 2)."""
+import collections
+import http.client
+import itertools
 import json
 import os
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = [p.strip() for p in os.environ.get("PEERS", "").split(",") if p.strip()]
+PEER_MAP = {p.split(":")[0]: p for p in PEERS}
+PEER_IDS = list(PEER_MAP.keys())
+
+
+class NodeState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+
+        # Outbound reliable FIFO queues per peer
+        self.outbox = {pid: collections.deque() for pid in PEER_IDS}
+        self.next_seq = {pid: 1 for pid in PEER_IDS}
+        self.expected_seq = {}
+
+        # Part 1: Chat & Lamport clock
+        self.lamport = 0
+        self.local_chat_seq = 0
+        self.known_chat_ids = set()
+        self.chat_log = []
+
+    def start_senders(self):
+        for pid, addr in PEER_MAP.items():
+            t = threading.Thread(target=self._sender_loop, args=(pid, addr), daemon=True)
+            t.start()
+
+    def _enqueue_to_peer(self, pid, payload):
+        seq = self.next_seq[pid]
+        self.next_seq[pid] = seq + 1
+        frame = dict(payload)
+        frame["seq"] = seq
+        self.outbox[pid].append(frame)
+        self.cond.notify_all()
+
+    def _broadcast(self, payload):
+        for pid in PEER_IDS:
+            self._enqueue_to_peer(pid, payload)
+
+    def say(self, text):
+        with self.lock:
+            self.lamport += 1
+            lamport = self.lamport
+            self.local_chat_seq += 1
+            msg_id = f"{NODE_ID}:{self.local_chat_seq}"
+            self.known_chat_ids.add(msg_id)
+            entry = {"text": text, "from": NODE_ID, "lamport": lamport}
+            self.chat_log.append(entry)
+            self._broadcast({
+                "type": "chat",
+                "id": msg_id,
+                "text": text,
+                "from": NODE_ID,
+                "lamport": lamport,
+            })
+            return dict(entry)
+
+    def get_log(self):
+        with self.lock:
+            return [dict(m) for m in self.chat_log]
+
+    def receive_frames(self, from_peer, frames):
+        with self.lock:
+            for frame in frames:
+                seq = frame["seq"]
+                exp = self.expected_seq.get(from_peer, 1)
+                if seq < exp:
+                    continue
+                if seq > exp:
+                    break
+                self._apply_frame(from_peer, frame)
+                self.expected_seq[from_peer] = exp + 1
+            return self.expected_seq.get(from_peer, 1) - 1
+
+    def _apply_frame(self, from_peer, frame):
+        ftype = frame["type"]
+        if ftype == "chat":
+            if frame["id"] in self.known_chat_ids:
+                return
+            self.known_chat_ids.add(frame["id"])
+            self.lamport = max(self.lamport, frame["lamport"]) + 1
+            self.chat_log.append({
+                "text": frame["text"],
+                "from": frame["from"],
+                "lamport": frame["lamport"],
+            })
+
+    def _sender_loop(self, pid, addr):
+        host, port_str = addr.split(":")
+        port = int(port_str)
+        conn = None
+        while True:
+            with self.cond:
+                while not self.outbox[pid]:
+                    self.cond.wait()
+                batch = list(itertools.islice(self.outbox[pid], 128))
+            payload = json.dumps({"from": NODE_ID, "frames": batch}).encode()
+            ack = None
+            for attempt in range(2):
+                reused = conn is not None
+                try:
+                    if conn is None:
+                        conn = http.client.HTTPConnection(host, port, timeout=0.8)
+                    conn.request(
+                        "POST",
+                        "/internal/frames",
+                        body=payload,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    if resp.status == 200:
+                        ack = json.loads(raw).get("ack", 0)
+                    break
+                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    if reused and attempt == 0:
+                        continue
+                    break
+                except Exception:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    break
+            if ack is not None:
+                with self.cond:
+                    q = self.outbox[pid]
+                    while q and q[0]["seq"] <= ack:
+                        q.popleft()
+            else:
+                time.sleep(0.1)
+
+
+STATE = NodeState()
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 2.0
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -17,21 +171,37 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length > 0 else b""
+        return json.loads(raw or b"{}")
 
     def do_GET(self):
-        if self.path == "/health":
+        path = urlsplit(self.path).path
+        if path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if path == "/log":
+            return self.reply(200, {"messages": STATE.get_log()})
+        self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        path = urlsplit(self.path).path
+        if path == "/say":
+            data = self.body()
+            msg = STATE.say(data["text"])
+            return self.reply(200, msg)
+        if path == "/internal/frames":
+            data = self.body()
+            ack = STATE.receive_frames(data["from"], data["frames"])
+            return self.reply(200, {"ack": ack})
+        self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    STATE.start_senders()
+    ReusableThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
