@@ -252,6 +252,9 @@ class NodeState:
                     raw = resp.read()
                     if resp.status == 200:
                         ack = json.loads(raw).get("ack", 0)
+                    else:
+                        conn.close()
+                        conn = None
                     break
                 except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
                     if conn is not None:
@@ -286,24 +289,37 @@ STATE = NodeState()
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 2.0
 
+    def parse_request(self):
+        self._raw_body = None
+        return super().parse_request()
+
+    def _drain_body(self):
+        if getattr(self, "_raw_body", None) is None and hasattr(self, "headers"):
+            length = int(self.headers.get("Content-Length", 0))
+            self._raw_body = self.rfile.read(length) if length > 0 else b""
+        return self._raw_body or b""
+
     def reply(self, status, body):
+        self._drain_body()
         data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
 
     def body(self):
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length) if length > 0 else b""
-        return json.loads(raw or b"{}")
+        return json.loads(self._drain_body() or b"{}")
 
     def do_GET(self):
         path = urlsplit(self.path).path
