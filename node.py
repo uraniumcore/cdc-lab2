@@ -25,8 +25,9 @@ class NodeState:
         self.next_seq = {pid: 1 for pid in PEER_IDS}
         self.expected_seq = {}
 
-        # Part 1: Chat & Lamport clock
+        # Part 1 & 2: Chat, Lamport clock, and Vector clock
         self.lamport = 0
+        self.vc = {}
         self.local_chat_seq = 0
         self.known_chat_ids = set()
         self.chat_log = []
@@ -52,10 +53,12 @@ class NodeState:
         with self.lock:
             self.lamport += 1
             lamport = self.lamport
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+            vc = {k: v for k, v in self.vc.items() if v > 0}
             self.local_chat_seq += 1
             msg_id = f"{NODE_ID}:{self.local_chat_seq}"
             self.known_chat_ids.add(msg_id)
-            entry = {"text": text, "from": NODE_ID, "lamport": lamport}
+            entry = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
             self.chat_log.append(entry)
             self._broadcast({
                 "type": "chat",
@@ -63,12 +66,13 @@ class NodeState:
                 "text": text,
                 "from": NODE_ID,
                 "lamport": lamport,
+                "vc": dict(vc),
             })
-            return dict(entry)
+            return dict(entry, vc=dict(vc))
 
     def get_log(self):
         with self.lock:
-            return [dict(m) for m in self.chat_log]
+            return [dict(m, vc=dict(m["vc"])) for m in self.chat_log]
 
     def receive_frames(self, from_peer, frames):
         with self.lock:
@@ -90,10 +94,14 @@ class NodeState:
                 return
             self.known_chat_ids.add(frame["id"])
             self.lamport = max(self.lamport, frame["lamport"]) + 1
+            for node, count in frame["vc"].items():
+                self.vc[node] = max(self.vc.get(node, 0), count)
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             self.chat_log.append({
                 "text": frame["text"],
                 "from": frame["from"],
                 "lamport": frame["lamport"],
+                "vc": dict(frame["vc"]),
             })
 
     def _sender_loop(self, pid, addr):
