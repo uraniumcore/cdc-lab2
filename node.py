@@ -7,12 +7,16 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = [p.strip() for p in os.environ.get("PEERS", "").split(",") if p.strip()]
 PEER_MAP = {p.split(":")[0]: p for p in PEERS}
 PEER_IDS = list(PEER_MAP.keys())
+
+
+def vc_leq(a, b):
+    return all(val <= b.get(node, 0) for node, val in a.items() if val > 0)
 
 
 class NodeState:
@@ -33,6 +37,10 @@ class NodeState:
         self.delivered_counts = {}
         self.pending_chat = []
         self.chat_log = []
+
+        # Part 4: Replicated key-value store
+        self.kv = {}
+        self.kv_counter = {}
 
     def start_senders(self):
         for pid, addr in PEER_MAP.items():
@@ -79,6 +87,37 @@ class NodeState:
         with self.lock:
             return [dict(m, vc=dict(m["vc"])) for m in self.chat_log]
 
+    def kv_get(self, key):
+        with self.lock:
+            return [{"value": v["value"], "vc": dict(v["vc"])} for v in self.kv.get(key, [])]
+
+    def kv_put(self, key, value, context):
+        with self.lock:
+            ctx = context or {}
+            new_vc = {n: int(c) for n, c in ctx.items() if int(c) > 0}
+            own_next = max(new_vc.get(NODE_ID, 0), self.kv_counter.get(key, 0)) + 1
+            self.kv_counter[key] = own_next
+            new_vc[NODE_ID] = own_next
+            version = {"value": value, "vc": new_vc}
+            self._merge_kv_version(key, version)
+            self._broadcast({
+                "type": "kv",
+                "key": key,
+                "version": {"value": value, "vc": dict(new_vc)},
+            })
+            return {"value": value, "vc": dict(new_vc)}
+
+    def _merge_kv_version(self, key, candidate):
+        c_vc = candidate["vc"]
+        self.kv_counter[key] = max(self.kv_counter.get(key, 0), c_vc.get(NODE_ID, 0))
+        current = self.kv.get(key, [])
+        if any(vc_leq(c_vc, v["vc"]) for v in current):
+            return False
+        kept = [v for v in current if not vc_leq(v["vc"], c_vc)]
+        kept.append({"value": candidate["value"], "vc": dict(c_vc)})
+        self.kv[key] = kept
+        return True
+
     def receive_frames(self, from_peer, frames):
         with self.lock:
             for frame in frames:
@@ -122,6 +161,8 @@ class NodeState:
             self.known_chat_ids.add(frame["id"])
             self.pending_chat.append(frame)
             self._deliver_ready_chats()
+        elif ftype == "kv":
+            self._merge_kv_version(frame["key"], frame["version"])
 
     def _sender_loop(self, pid, addr):
         host, port_str = addr.split(":")
@@ -208,6 +249,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if path == "/log":
             return self.reply(200, {"messages": STATE.get_log()})
+        if path.startswith("/kv/"):
+            key = unquote(path[4:])
+            return self.reply(200, {"versions": STATE.kv_get(key)})
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -223,6 +267,12 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        path = urlsplit(self.path).path
+        if path.startswith("/kv/"):
+            key = unquote(path[4:])
+            data = self.body()
+            ver = STATE.kv_put(key, data["value"], data.get("context"))
+            return self.reply(200, ver)
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
