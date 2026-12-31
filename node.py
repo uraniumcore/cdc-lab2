@@ -25,11 +25,13 @@ class NodeState:
         self.next_seq = {pid: 1 for pid in PEER_IDS}
         self.expected_seq = {}
 
-        # Part 1 & 2: Chat, Lamport clock, and Vector clock
+        # Part 1, 2 & 3: Chat, Lamport clock, Vector clock, and Causal delivery
         self.lamport = 0
         self.vc = {}
         self.local_chat_seq = 0
         self.known_chat_ids = set()
+        self.delivered_counts = {}
+        self.pending_chat = []
         self.chat_log = []
 
     def start_senders(self):
@@ -51,6 +53,7 @@ class NodeState:
 
     def say(self, text):
         with self.lock:
+            seen = {k: v for k, v in self.delivered_counts.items() if v > 0}
             self.lamport += 1
             lamport = self.lamport
             self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
@@ -58,6 +61,7 @@ class NodeState:
             self.local_chat_seq += 1
             msg_id = f"{NODE_ID}:{self.local_chat_seq}"
             self.known_chat_ids.add(msg_id)
+            self.delivered_counts[NODE_ID] = self.delivered_counts.get(NODE_ID, 0) + 1
             entry = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
             self.chat_log.append(entry)
             self._broadcast({
@@ -67,6 +71,7 @@ class NodeState:
                 "from": NODE_ID,
                 "lamport": lamport,
                 "vc": dict(vc),
+                "seen": seen,
             })
             return dict(entry, vc=dict(vc))
 
@@ -87,22 +92,36 @@ class NodeState:
                 self.expected_seq[from_peer] = exp + 1
             return self.expected_seq.get(from_peer, 1) - 1
 
+    def _deliver_ready_chats(self):
+        progressed = True
+        while progressed:
+            progressed = False
+            for idx, m in enumerate(self.pending_chat):
+                seen = m.get("seen", {})
+                if all(self.delivered_counts.get(n, 0) >= cnt for n, cnt in seen.items()):
+                    self.pending_chat.pop(idx)
+                    self.lamport = max(self.lamport, m["lamport"]) + 1
+                    for node, count in m["vc"].items():
+                        self.vc[node] = max(self.vc.get(node, 0), count)
+                    self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+                    self.delivered_counts[m["from"]] = self.delivered_counts.get(m["from"], 0) + 1
+                    self.chat_log.append({
+                        "text": m["text"],
+                        "from": m["from"],
+                        "lamport": m["lamport"],
+                        "vc": dict(m["vc"]),
+                    })
+                    progressed = True
+                    break
+
     def _apply_frame(self, from_peer, frame):
         ftype = frame["type"]
         if ftype == "chat":
             if frame["id"] in self.known_chat_ids:
                 return
             self.known_chat_ids.add(frame["id"])
-            self.lamport = max(self.lamport, frame["lamport"]) + 1
-            for node, count in frame["vc"].items():
-                self.vc[node] = max(self.vc.get(node, 0), count)
-            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
-            self.chat_log.append({
-                "text": frame["text"],
-                "from": frame["from"],
-                "lamport": frame["lamport"],
-                "vc": dict(frame["vc"]),
-            })
+            self.pending_chat.append(frame)
+            self._deliver_ready_chats()
 
     def _sender_loop(self, pid, addr):
         host, port_str = addr.split(":")
