@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -41,6 +42,10 @@ class NodeState:
         # Part 4: Replicated key-value store
         self.kv = {}
         self.kv_counter = {}
+
+        # Part 6: Bank balances & Chandy-Lamport snapshot
+        self.balance = 1000
+        self.snapshots = {}
 
     def start_senders(self):
         for pid, addr in PEER_MAP.items():
@@ -118,6 +123,51 @@ class NodeState:
         self.kv[key] = kept
         return True
 
+    def get_balance(self):
+        with self.lock:
+            return self.balance
+
+    def transfer(self, target_id, amount):
+        amt = int(amount)
+        if target_id not in PEER_MAP:
+            raise ValueError(f"unknown peer: {target_id}")
+        with self.lock:
+            self.balance -= amt
+            self._enqueue_to_peer(target_id, {
+                "type": "transfer",
+                "amount": amt,
+            })
+            return {"balance": self.balance}
+
+    def start_snapshot(self):
+        sid = uuid.uuid4().hex
+        with self.lock:
+            self._init_snapshot_locked(sid, marker_from=None)
+        return sid
+
+    def _init_snapshot_locked(self, sid, marker_from=None):
+        in_flight = {pid: [] for pid in PEER_IDS}
+        open_channels = set(PEER_IDS)
+        if marker_from is not None:
+            open_channels.discard(marker_from)
+        self.snapshots[sid] = {
+            "balance": self.balance,
+            "in_flight": in_flight,
+            "open_channels": open_channels,
+        }
+        self._broadcast({"type": "marker", "sid": sid})
+
+    def get_snapshot(self, sid):
+        with self.lock:
+            snap = self.snapshots.get(sid)
+            if snap is None:
+                return None
+            return {
+                "done": len(snap["open_channels"]) == 0,
+                "balance": snap["balance"],
+                "in_flight": {pid: list(vals) for pid, vals in snap["in_flight"].items()},
+            }
+
     def receive_frames(self, from_peer, frames):
         with self.lock:
             for frame in frames:
@@ -163,6 +213,18 @@ class NodeState:
             self._deliver_ready_chats()
         elif ftype == "kv":
             self._merge_kv_version(frame["key"], frame["version"])
+        elif ftype == "transfer":
+            amt = int(frame["amount"])
+            for snap in self.snapshots.values():
+                if from_peer in snap["open_channels"]:
+                    snap["in_flight"][from_peer].append(amt)
+            self.balance += amt
+        elif ftype == "marker":
+            sid = frame["sid"]
+            if sid not in self.snapshots:
+                self._init_snapshot_locked(sid, marker_from=from_peer)
+            else:
+                self.snapshots[sid]["open_channels"].discard(from_peer)
 
     def _sender_loop(self, pid, addr):
         host, port_str = addr.split(":")
@@ -252,6 +314,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/kv/"):
             key = unquote(path[4:])
             return self.reply(200, {"versions": STATE.kv_get(key)})
+        if path == "/balance":
+            return self.reply(200, {"balance": STATE.get_balance()})
+        if path.startswith("/snapshot/"):
+            sid = unquote(path[len("/snapshot/"):])
+            snap = STATE.get_snapshot(sid)
+            if snap is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+            return self.reply(200, snap)
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -260,6 +330,14 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body()
             msg = STATE.say(data["text"])
             return self.reply(200, msg)
+        if path == "/transfer":
+            data = self.body()
+            res = STATE.transfer(data["to"], data["amount"])
+            return self.reply(200, res)
+        if path == "/snapshot":
+            self.body()
+            sid = STATE.start_snapshot()
+            return self.reply(200, {"id": sid})
         if path == "/internal/frames":
             data = self.body()
             ack = STATE.receive_frames(data["from"], data["frames"])
